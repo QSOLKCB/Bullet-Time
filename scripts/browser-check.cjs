@@ -15,7 +15,7 @@ const fail = message => { console.error('FAIL:', message); process.exitCode = 1;
 (async () => {
   await new Promise(r => server.listen(0, r));
   const base = `http://127.0.0.1:${server.address().port}/`;
-  const browser = await chromium.launch({args:['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', '--autoplay-policy=no-user-gesture-required']});
+  const browser = await chromium.launch({executablePath:process.env.CHROMIUM_PATH||undefined,args:['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', '--autoplay-policy=no-user-gesture-required']});
   const page = await browser.newPage({viewport:{width:1280, height:720}});
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
@@ -56,7 +56,7 @@ const fail = message => { console.error('FAIL:', message); process.exitCode = 1;
   });
   await aim();
   await page.keyboard.press('KeyQ');
-  await page.waitForTimeout(400);
+  await page.waitForFunction(() => __bulletTime.game.slow >= 0.9);
   for (let i = 0; i < 4; i++) { await page.evaluate(() => __bulletTime.game.requestShot()); await page.waitForTimeout(120); }
   const s2 = await page.evaluate(() => ({slow:__bulletTime.game.slow, bullets:__bulletTime.game.bullets.length, focus:__bulletTime.game.focus}));
   console.log('bullet time', s2);
@@ -68,8 +68,14 @@ const fail = message => { console.error('FAIL:', message); process.exitCode = 1;
   // Shootdodge with the real binding (hold D, tap Shift).
   await page.waitForTimeout(500); await aim();
   await page.keyboard.down('KeyD'); await page.keyboard.press('ShiftLeft');
-  await page.waitForTimeout(260);
-  const s3 = await page.evaluate(() => ({diving:__bulletTime.game.player.diving, slow:__bulletTime.game.slow, roll:__bulletTime.game.player.roll}));
+  // Sample the actual dive frame, even if a software GPU takes longer than
+  // the old 260 ms sleep to present the first frame after pressing Shift.
+  const diveFrame = await page.waitForFunction(() => {
+    const g = __bulletTime.game;
+    if (g.player.diving && g.slow >= 0.5) return {diving:true, slow:g.slow, roll:g.player.roll};
+    return false;
+  });
+  const s3 = await diveFrame.jsonValue();
   await page.evaluate(() => __bulletTime.game.requestShot());
   await page.waitForTimeout(120);
   await shot('03-shootdodge');
@@ -114,7 +120,7 @@ const fail = message => { console.error('FAIL:', message); process.exitCode = 1;
     const p = g.player; Object.assign(p, {x:-6, z:2, y:0, vy:0, diving:false, prone:0, crouch:false, eye:1.68}); g.glass.forEach(q => { q.intact = false; }); g.refreshBlockers();
     p.yaw = 0; p.pitch = Math.atan2(1.95 - p.eye, 14);
   });
-  await page.waitForFunction(() => { const w = __bulletTime.game.weapon; return w.switching === 0 && w.cooldown === 0 && w.reload === 0; }, null, {timeout:5000});
+  await page.waitForFunction(() => { const w = __bulletTime.game.weapon; return w.switching === 0 && w.cooldown === 0 && w.reload === 0; }, null, {timeout:20000});
   await page.waitForTimeout(200);
   const started = await page.evaluate(() => {
     const g = __bulletTime.game, w = g.weapon, b = g.bots[0];
@@ -123,17 +129,17 @@ const fail = message => { console.error('FAIL:', message); process.exitCode = 1;
   });
   await page.waitForTimeout(700);
   await shot('05-bullet-cam');
-  await page.waitForFunction(() => __bulletTime.game.killcam?.phase === 'impact', null, {timeout:8000}).catch(() => fail('bullet camera never reached the impact orbit'));
+  await page.waitForFunction(() => __bulletTime.game.killcam?.phase === 'impact', null, {timeout:25000}).catch(() => fail('bullet camera never reached the impact orbit'));
   await page.waitForTimeout(350);
   await shot('06-final-kill-orbit');
   console.log('killcam', started);
   if (!started) fail('final kill did not start the bullet camera');
-  await page.waitForTimeout(2500);
+  await page.waitForFunction(() => !__bulletTime.game.killcam && __bulletTime.game.stats.waves >= 1);
   const s4 = await page.evaluate(() => ({killcam:!!__bulletTime.game.killcam, waves:__bulletTime.game.stats.waves}));
   console.log('after killcam', s4);
   if (s4.killcam || s4.waves < 1) fail('bullet camera did not hand back control after clearing the wave');
   // Incoming fire seen in bullet time: a burst from a gunman ahead of the player.
-  await page.waitForFunction(() => !__bulletTime.game.killcam, null, {timeout:8000});
+  await page.waitForFunction(() => !__bulletTime.game.killcam, null, {timeout:25000});
   await page.evaluate(() => {
     const g = __bulletTime.game, p = g.player; g.breakTimer = 999; g.player.invulnerable = 99;
     const b = g.spawnBot('grunt'); Object.assign(b, {x:-6, z:-9, think:99, wait:99, moveX:0, moveZ:0}); g.bots = [b];
@@ -158,8 +164,39 @@ const fail = message => { console.error('FAIL:', message); process.exitCode = 1;
   if (after.drawn !== before.drawn || after.skipped <= before.skipped) fail('paused frame was redrawn every refresh');
   // Death → results.
   await page.evaluate(() => { const t = __bulletTime; t.beginPlaying(); t.game.player.invulnerable = 0; t.game.damage(500, [0, 1, 0]); });
-  await page.locator('#results').waitFor({state:'visible', timeout:8000}).catch(() => fail('death did not reach the results screen'));
+  await page.locator('#results').waitFor({state:'visible', timeout:25000}).catch(() => fail('death did not reach the results screen'));
   await shot('09-results');
+  await page.click('#results-menu');
+  const second = page.locator('#stations button').nth(1);
+  if (!await second.isDisabled()) fail('a failed case unlocked the next venue');
+  // Exercise the results and persistence boundary. Full combat runs live in circuit.test.mjs.
+  await page.click('#start');
+  await page.waitForFunction(() => __bulletTime.state === 'playing');
+  await page.evaluate(() => {
+    const g = __bulletTime.game;
+    g.wave = g.rounds.length; g.queue = []; g.bots = []; g.breakTimer = 0;
+    g.shards.forEach(s => s.taken = true); g.stats.slowKills = 3;
+  });
+  await page.locator('#next-case').waitFor();
+  if (!(await page.innerText('#case-summary')).includes('3/28')) fail('case marks missing');
+  await shot('10-case-clear');
+  await page.click('#next-case');
+  await page.waitForFunction(() => __bulletTime.state === 'playing' && __bulletTime.game.level === 1);
+  await shot('11-cold-freight');
+  await page.keyboard.press('Escape');
+  await page.click('#quit');
+  await page.reload();
+  await second.waitFor();
+  if (await second.isDisabled()) fail('unlock did not persist');
+  await page.selectOption('#perk', {label:'Reserve'});
+  await page.click('#mode-daily');
+  await page.click('#start');
+  await page.waitForFunction(() => __bulletTime.state === 'playing');
+  const daily = await page.evaluate(() => {
+    const g = __bulletTime.game;
+    return !!g.daily && !g.perk && !g.overtime && g.rounds.length === 3;
+  });
+  if (!daily) fail('daily challenge inherited campaign rules');
   if (errors.length) fail('console errors:\n' + errors.join('\n'));
   await browser.close(); server.close();
   console.log(process.exitCode ? 'Browser check FAILED' : 'Browser check passed');

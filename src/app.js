@@ -1,3 +1,4 @@
+import {dailyPlan,utcDay,streakAt,CASES,PERKS,SAVE_KEY,readCircuit,totalMarks,recordRun,unlocked,frontier} from './circuit.js';
 import {Game, RULES, WEAPONS} from './game.js';
 import {Renderer} from './renderer.js';
 import {Sound} from './audio.js';
@@ -17,7 +18,7 @@ let contextEpoch = 0;
 document.addEventListener('pointerdown', () => { if (sound.context?.state !== 'running') sound.start(); }, {passive:true});
 const storage = {
   get(key, fallback) { try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; } },
-  set(key, value) { try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* Storage is optional. */ } }
+  set(key, value) { try { localStorage.setItem(key, JSON.stringify(value)); } catch { $('save-notice').hidden=false; } }
 };
 const prefs = {sensitivity:1, padSensitivity:1, deadzone:0.16, volume:0.5, musicVolume:0.3, profile:'mouse', invert:false, focusHold:false, killcam:true,
   reduced:matchMedia('(prefers-reduced-motion: reduce)').matches, lowQuality:false, skins:normalizeSkins()};
@@ -29,7 +30,9 @@ if (stored && typeof stored === 'object') {
   prefs.skins = normalizeSkins(stored.skins);
 }
 let best = storage.get('bullettime.best', 0); if (!Number.isFinite(best) || best < 0) best = 0;
-let selectedMode = 'run', game = new Game('practice', 3), renderer = null, graphicsLost = false, state = 'menu';
+const profile=readCircuit(storage.get(SAVE_KEY,null));
+let venue=frontier(profile), overtime=false;
+let selectedMode = 'circuit', game = new Game('practice', 3, {level:venue}), renderer = null, graphicsLost = false, state = 'menu';
 let keys = new Set(), mouseFire = false, mouseFocus = false, queuedJump = false, queuedDive = false, pad = {}, last = 0, hudElapsed = 0, heartTimer = 0;
 let controllerStatus = '', announcementUntil = 0, hitTime = 0, hitHead = false, hitKilled = false, damageTime = 0, feed = [];
 const effects = {particles:[], rings:[], flashes:[], shards:[], casings:[], labels:[], indicators:[], fovKick:0, shake:0, wave:0, denied:0};
@@ -48,11 +51,83 @@ function resetEffects() {
   $('announcement').replaceChildren(); $('kill-feed').replaceChildren(); document.body.classList.remove('cinematic', 'slow');
 }
 function updateBest() { $('best-score').textContent = `PERSONAL BEST ${best ? best.toLocaleString() : '—'}`; }
-function chooseMode(mode) {
-  selectedMode = mode;
-  for (const name of ['run','practice']) { const b = $(`mode-${name}`); b.classList.toggle('active', mode === name); b.setAttribute('aria-pressed', String(mode === name)); }
+const caseNo=i=>String(i+1).padStart(2,'0');
+const modes=['circuit','daily','run','practice'];
+const stations=CASES.map((stage,i)=>{
+  const b=document.createElement('button');
+  b.textContent=caseNo(i);
+  b.onclick=()=>{venue=i;overtime=false;refreshRoute();};
+  $('stations').append(b);
+  return b;
+});
+for(const perk of PERKS) $('perk').add(new Option(perk.name));
+$('perk').onchange=()=>{
+  const i=$('perk').selectedIndex;
+  if(PERKS[i]?.cost<=totalMarks(profile))profile.perk=i;
+  storage.set(SAVE_KEY,profile);
+  refreshRoute();
+};
+$('overtime').onclick=()=>{overtime=!overtime;refreshRoute();};
+function refreshRoute(){
+  const campaign=selectedMode==='circuit', marks=totalMarks(profile);
+  const daily=selectedMode==='daily' ? dailyPlan(utcDay(Date.now())) : null;
+  if(daily)venue=daily.level;
+  if(campaign && !unlocked(profile,venue))venue=frontier(profile);
+  const stage=CASES[venue], row=profile.records[venue];
+  if(!campaign || !row.marks)overtime=false;
+  for(const [i,b] of stations.entries()){
+    b.disabled=daily ? venue!==i : campaign && !unlocked(profile,i);
+    b.setAttribute('aria-pressed',String(venue===i));
+    const record=profile.records[i];
+    b.classList.toggle('cleared',!!record.marks);
+    b.title=CASES[i].name+(daily?'':b.disabled?' · Clear the previous case':record.marks?' · Cleared':'');
+    b.setAttribute('aria-label',caseNo(i)+' '+b.title);
+  }
+  $('route-title').textContent=campaign?'NIGHT CIRCUIT / CASE FILES':'SELECT ARENA';
+  $('mark-count').textContent='◆ '+marks+' / 28';
+  $('venue').textContent=stage.name;
+  $('venue-line').textContent=stage.line;
+  $('wave-count').textContent=campaign?(stage.waves.length+Number(overtime))+' WAVES':selectedMode==='run'?'ENDLESS':'PRACTICE';
+  $('modifiers').hidden=$('objectives').hidden=!campaign;
+  const [,target,label]=stage.goal;
+  $('objectives').replaceChildren(...['Clear','3 shards',target+' '+label,'Overtime'].map((goal,i)=>{
+    const el=document.createElement('span');
+    const earned=!!(row.marks & (1<<i));
+    el.textContent=(earned?'◆ ':'◇ ')+goal;
+    el.classList.toggle('earned',earned);
+    return el;
+  }));
+  for(const [i,p] of PERKS.entries()){
+    const option=$('perk').options[i];
+    option.disabled=marks<p.cost;
+    option.textContent=p.name+(option.disabled?' · '+p.cost+' marks':'');
+  }
+  $('perk').selectedIndex=profile.perk;
+  $('overtime').disabled=!row.marks;
+  $('overtime').setAttribute('aria-pressed',String(overtime));
+  $('overtime').title=row.marks?'Extra wave · health only recovers between waves or via abilities':'Clear this case to unlock Overtime';
+  $('perk-info').textContent=campaign?PERKS[profile.perk].hint+' · '+(overtime?'Extra wave, no passive healing':row.marks?'Overtime available':'Clear to unlock Overtime'):
+    selectedMode==='practice'?'Explore all seven arenas without taking damage.':'One life. No abilities. Set a record for each arena.';
+  const score=campaign?(overtime?row.overtime:row.best):row.endless;
+  $('score-target').textContent=selectedMode==='practice'?'UNRANKED':(overtime?'OVERTIME':'VENUE')+' BEST   '+(score?score.toLocaleString():'—');
+  $('launch-label').textContent=campaign?(overtime?'OVERTIME ':row.marks?'REPLAY CASE ':'START CASE ')+caseNo(venue):selectedMode==='run'?'START GAUNTLET':'ENTER RANGE';
+  if(daily){
+    $('route-title').textContent='DAILY / '+new Date(daily.day*86400000).toISOString().slice(0,10);
+    $('mark-count').textContent=streakAt(profile,daily.day)+' DAY STREAK';
+    $('wave-count').textContent='3 WAVES';
+    $('perk-info').textContent='Same starting seed all day. No abilities. Clear all waves to extend your streak.';
+    $('score-target').textContent='DAILY BEST   '+(profile.daily.day===daily.day?profile.daily.best.toLocaleString():'—');
+    $('launch-label').textContent='START DAILY';
+  }
+  if(state==='menu' && game.world.level!==venue)game=new Game('practice',3,{level:venue});
 }
-$('mode-run').onclick = () => chooseMode('run'); $('mode-practice').onclick = () => chooseMode('practice');
+function chooseMode(mode) {
+  if(selectedMode==='daily' && mode==='circuit')venue=frontier(profile);
+  selectedMode = mode;
+  for (const name of modes) { const b = $('mode-'+name); b.classList.toggle('active', mode === name); b.setAttribute('aria-pressed', String(mode === name)); }
+  refreshRoute();
+}
+for(const mode of modes)$('mode-'+mode).onclick=()=>chooseMode(mode);
 
 // ---- Settings ---------------------------------------------------------------
 function syncPrefs() {
@@ -129,10 +204,17 @@ function requestLock() {
 }
 function startRun() {
   if (!renderer) return;
-  game = new Game(selectedMode, Date.now() >>> 0, {killcam:prefs.killcam}); clearInput(); resetEffects(); clock.reset();
-  $('hud-mode').textContent = selectedMode === 'run' ? 'THE GAUNTLET / ONE LIFE' : 'THE RANGE / PRACTICE';
+  const day=selectedMode==='daily'?utcDay(Date.now()):undefined;
+  if(day)venue=dailyPlan(day).level;
+  const circuit=selectedMode==='circuit';
+  game=new Game(selectedMode==='practice'?'practice':'run',Date.now()>>>0,
+    {level:venue,day,circuit,perk:profile.perk,overtime,killcam:prefs.killcam});
+  clearInput(); resetEffects(); clock.reset();
+  $('hud-mode').textContent=(day?'DAILY':circuit?(overtime?'OVERTIME':'CASE '+caseNo(venue)):selectedMode==='run'?'GAUNTLET':'RANGE')+' / '+CASES[venue].name.toUpperCase();
   setScreen('paused'); requestLock(); sound.play('start');
-  announce(selectedMode === 'run' ? 'THE CLOCK IS YOURS.' : 'TAKE YOUR TIME.', selectedMode === 'run' ? 'Hostiles inbound. Bend time, dive, survive.' : 'No incoming fire. Practise your dives and timing.', 2.4);
+  if(day)announce('DAILY REWIND','Three waves · no abilities · one life',2.8);
+  else if(circuit)announce(CASES[venue].name.toUpperCase(),overtime?'Overtime · extra wave · no passive healing':'Collect three shards before the final wave ends',2.8);
+  else announce(selectedMode === 'run' ? 'THE CLOCK IS YOURS.' : 'TAKE YOUR TIME.', selectedMode === 'run' ? 'Hostiles inbound. Bend time, dive, survive.' : 'No incoming fire. Practise your dives and timing.', 2.4);
   updateHUD();
 }
 function pauseGame() {
@@ -143,9 +225,15 @@ function pauseGame() {
 }
 function menu() {
   clearInput(); setScreen('menu'); if (document.pointerLockElement) document.exitPointerLock();
-  resetEffects(); game = new Game('practice', 3); updateBest(); $('start').focus();
+  resetEffects();
+  if(game.circuit && !game.daily && game.won && !overtime)venue=frontier(profile);
+  game = new Game('practice', 3, {level:venue}); refreshRoute(); updateBest(); $('start').focus();
 }
 $('start').onclick = startRun; $('restart').onclick = startRun; $('play-again').onclick = startRun;
+$('next-case').onclick=()=>{
+  if(!game.won || game.daily || venue>=CASES.length-1)return;
+  venue++; overtime=false; refreshRoute(); startRun();
+};
 $('resume').onclick = requestLock; $('quit').onclick = menu; $('results-menu').onclick = menu;
 document.addEventListener('pointerlockchange', () => {
   if (document.pointerLockElement === canvas) { if (state === 'paused') beginPlaying(); else if (state !== 'playing') document.exitPointerLock(); }
@@ -233,7 +321,9 @@ function pollController() {
   if (pad.up || pad.down) { current = (current + (pad.up ? -1 : 1) + controls.length) % controls.length; controls[current]?.focus(); }
   const node = controls[current];
   if ((pad.left || pad.right) && node) {
-    if (node.tagName === 'SELECT') { node.selectedIndex = (node.selectedIndex + (pad.left ? -1 : 1) + node.options.length) % node.options.length; node.dispatchEvent(new Event('change')); }
+    if (node.tagName === 'SELECT') { let i=node.selectedIndex;
+      do { i=(i+(pad.left?-1:1)+node.options.length)%node.options.length; } while(node.options[i].disabled);
+      node.selectedIndex=i; node.dispatchEvent(new Event('change')); }
     if (node.type === 'range') { node.value = clamp(Number(node.value) + (pad.left ? -1 : 1)*Number(node.step || 0.05), Number(node.min), Number(node.max)); node.dispatchEvent(new Event('input')); }
   }
   if (pad.accept) {
@@ -321,6 +411,8 @@ function consumeEvents() {
         if (e.from) effects.indicators.push({x:e.from[0], z:e.from[2], life:1.2});
         break;
       }
+      case 'shard': sound.play('loaded');pushFeed('TIME SHARD '+e.count+'/3 · +250 · +25 FOCUS',2.5);break;
+      case 'revive': sound.play('waveClear');announce('SECOND WIND','25 HP · ability spent',1.5);break;
       case 'death': sound.play('death'); announce('DOWN.', 'The clock always wins in the end.', 2); break;
       case 'spawn': sound.play('spawn'); break;
       case 'wave': sound.play('wave'); if (state === 'playing' || game.mode === 'run') announce(`WAVE ${String(e.wave).padStart(2, '0')}`, `${e.count} hostiles inbound`, 1.8); break;
@@ -375,7 +467,21 @@ function updateEffects(dt) {
 function updateHUD() {
   const w = game.weapon, s = game.stats, p = game.player, def = game.weaponDef, ammo = game.ammo[w.index];
   $('score').textContent = String(s.score).padStart(6, '0');
-  $('wave').textContent = `WAVE ${String(Math.max(1, game.wave)).padStart(2, '0')}`;
+  $('wave').textContent = 'WAVE '+String(Math.max(1,game.wave)).padStart(2,'0')+(game.circuit?' / '+game.rounds.length:'');
+  $('mission-goals').hidden=!game.circuit;
+  if(game.circuit){
+    const [field,target,label]=CASES[game.level].goal;
+    const left=game.shards.filter(shard=>!shard.taken);
+    let bearing='';
+    if(left.length){
+      const dist=t=>Math.hypot(t.x-p.x,t.z-p.z);
+      const near=left.sort((a,b)=>dist(a)-dist(b))[0];
+      const angle=Math.atan2(near.x-p.x,p.z-near.z)-p.yaw;
+      bearing=' · '+'↑↗→↘↓↙←↖'[(Math.round(angle*4/Math.PI)%8+8)%8]+' '+Math.ceil(dist(near))+'m';
+    }
+    $('mission-goals').textContent='◆ SHARDS '+(3-left.length)+'/3'+bearing+
+      (game.daily?'':'\n'+label.toUpperCase()+' '+Math.min(target,s[field])+'/'+target);
+  }
   const hostiles = game.bots.length + game.queue.length;
   $('wave-label').textContent = game.breakTimer > 0 && game.wave > 0 ? `NEXT WAVE IN ${Math.ceil(game.breakTimer)}` : game.wave ? `HOSTILES ${hostiles}` : 'STAND BY';
   $('combo').textContent = game.combo > 1 ? `${Math.min(game.combo, 5)}× MULTIPLIER / ${game.combo} CHAIN` : 'CHAIN KILLS FOR A MULTIPLIER';
@@ -393,17 +499,41 @@ function updateHUD() {
     : xbox ? 'LT BULLET TIME · B SHOOTDODGE · Y WEAPON' : 'Q / RMB BULLET TIME · SHIFT DIVE · 1–6 GUNS';
 }
 function finish() {
-  clearInput(); const s = game.stats, newRecord = s.score > best;
+  clearInput();
+  const s=game.stats, newRecord=!game.circuit && s.score>best;
+  const previous=totalMarks(profile);
+  recordRun(profile,game);
+  storage.set(SAVE_KEY,profile);
   if (newRecord) { best = s.score; storage.set('bullettime.best', best); } updateBest();
   $('final-score').textContent = s.score.toLocaleString(); $('record-label').textContent = newRecord ? 'NEW PERSONAL BEST' : 'FINAL SCORE';
   $('results-title').textContent = s.waves >= 8 ? 'A LEGEND IN SLOW MOTION.' : s.waves >= 4 ? 'THEY’LL TALK ABOUT THIS ONE.' : 'YOU WENT DOWN SWINGING.';
+  const hasNext=game.won && !game.daily && !game.overtime && venue<CASES.length-1;
+  $('next-case').hidden=!hasNext;
+  $('play-again').classList.toggle('secondary-run',hasNext);
+  $('results-eyebrow').textContent=CASES[venue].name.toUpperCase()+' / '+(game.circuit?(overtime?'OVERTIME':'CASE '+caseNo(venue)):'GAUNTLET');
+  $('case-summary').hidden=!game.circuit;
+  if(game.daily){
+    $('results-title').textContent=game.won?'DAILY CLEARED.':'TRY AGAIN.';
+    $('results-eyebrow').textContent='DAILY / '+CASES[venue].name.toUpperCase();
+    $('case-summary').textContent=streakAt(profile,game.daily.day)+' DAY STREAK · DAILY BEST '+
+      (profile.daily.day===game.daily.day?profile.daily.best.toLocaleString():'—');
+  }else if(game.circuit){
+    const [key,target,label]=CASES[venue].goal;
+    const count=totalMarks(profile);
+    const rewards=PERKS.filter(p=>p.cost>previous && p.cost<=count).map(p=>p.name);
+    $('results-title').textContent=game.won?(hasNext?'CASE CLEARED.':overtime?'OVERTIME CLEARED.':'CIRCUIT COMPLETE.'):'CASE FAILED.';
+    $('case-summary').textContent=(game.won?'◆ +'+(count-previous)+' MARKS · '+count+'/28':'Clear all waves to bank marks')+
+      '\n'+game.shards.filter(a=>a.taken).length+'/3 shards · '+s[key]+'/'+target+' '+label+
+      (rewards.length?'\nUnlocked in menu · '+rewards.join(' + '):'');
+    if(hasNext)$('next-case').textContent='NEXT / '+CASES[venue+1].name.toUpperCase()+' ↗';
+  }
   const minutes = Math.floor(s.time/60), seconds = Math.floor(s.time%60);
   const rows = [['WAVES CLEARED', s.waves], ['KILLS', s.kills], ['ACCURACY', `${s.shots ? Math.round(s.hits/s.shots*100) : 0}%`], ['HEADSHOTS', s.heads], ['BULLET TIME KILLS', s.slowKills],
     ['MID-DIVE KILLS', s.airKills], ['BEST CHAIN', s.bestCombo], ['GLASS BROKEN', s.glass], ['SURVIVED', `${minutes}:${String(seconds).padStart(2, '0')}`]];
   $('results-grid').replaceChildren();
   for (const [label, value] of rows) { const cell = document.createElement('div'), b = document.createElement('b'), small = document.createElement('small'); b.textContent = value; small.textContent = label; cell.append(b, small); $('results-grid').append(cell); }
   $('rank').textContent = s.score >= 20000 ? 'S-RANK / TIME BENDS AROUND YOU.' : s.score >= 9000 ? 'A-RANK / POETRY IN SLOW MOTION.' : s.score >= 3500 ? 'B-RANK / THE SECOND IS YOURS.' : 'C-RANK / DIVE MORE. FEAR LESS.';
-  sound.play('end'); setScreen('results'); if (document.pointerLockElement) document.exitPointerLock(); $('play-again').focus();
+  sound.play('end'); setScreen('results'); if (document.pointerLockElement) document.exitPointerLock(); $(hasNext?'next-case':'play-again').focus();
 }
 
 // ---- Overlay ----------------------------------------------------------------
@@ -521,7 +651,7 @@ async function offline() {
     });
   } catch { $('offline-status').textContent = 'ONLINE PLAY / OFFLINE CACHE UNAVAILABLE'; }
 }
-syncPrefs(); updateBest();
+syncPrefs(); updateBest(); refreshRoute();
 try { renderer = new Renderer(canvas, game.world); renderer.setSkins(prefs.skins); last = performance.now(); requestAnimationFrame(frame); }
 catch (error) { showError(error.message); $('start').disabled = true; }
 $('start').focus();

@@ -1,14 +1,17 @@
-import {clamp, mix, smooth, perspective, view, roll, multiply, transform, aimAngles, figureRotation} from './math.js';
+import {CASES} from './circuit.js';
+import * as part from './fixtures.js';
+import {surfaces} from './surfaces.js';
+import {seededRandom, clamp, mix, smooth, perspective, view, roll, multiply, transform, aimAngles, figureRotation} from './math.js';
 import {WEAPON_SKINS, ENEMY_SKINS, DEFAULT_SKINS, normalizeSkins, weaponPattern} from './skins.js';
 // Raw WebGL renderer (WebGL 2 preferred, WebGL 1 fallback), adapted from the
 // QSOLKCB/QUICKSCOPER batched-box renderer. Three draw modes share one program:
 //   0 lit geometry, 1 additive points (debris), 2 unlit additive glow (bullets).
 // uSlow colour-grades the world during bullet time; glow stays vivid.
 const VS = `attribute vec3 aPosition; attribute vec3 aNormal; attribute vec3 aColor;
-uniform mat4 uVP; uniform vec3 uEye; uniform float uMode; uniform float uPointScale;
-varying vec3 vColor; varying float vDepth; varying float vAlpha; varying float vGlow;
+uniform mat4 uVP; uniform mediump vec3 uEye; uniform float uMode; uniform float uPointScale;
+varying vec3 vPos; varying vec3 vNormal; varying vec3 vColor; varying float vDepth; varying float vAlpha; varying float vGlow;
 void main(){
-  vDepth=length(aPosition-uEye);
+  vPos=aPosition; vNormal=aNormal; vDepth=length(aPosition-uEye);
   gl_Position=uVP*vec4(aPosition,1.0);
   vAlpha=1.0; gl_PointSize=1.0; vGlow=0.0; vColor=aColor;
   if(uMode<0.5){
@@ -18,22 +21,70 @@ void main(){
     float height=clamp(aPosition.y/8.0,0.0,1.0);
     vec3 lit=aColor*(0.38+key*0.55+fill*0.2+height*0.1);
     vColor=mix(lit,min(aColor,vec3(1.0)),emissive); vGlow=emissive;
+    if(aColor.r<0.0) { vGlow=aColor.r; vColor=aColor; }
   } else if(uMode<1.5){
     vAlpha=aNormal.y; vGlow=1.0;
     gl_PointSize=clamp(aNormal.x*uPointScale/max(0.01,gl_Position.w),1.0,22.0);
   } else { vGlow=1.0; }
 }`;
 const FS = `precision mediump float;
-varying vec3 vColor; varying float vDepth; varying float vAlpha; varying float vGlow;
+uniform mediump vec3 uEye; uniform vec3 uTint; uniform vec3 uHot;
+uniform sampler2D uPlate; uniform sampler2D uSign; uniform sampler2D uLight;
+uniform float uStatic;
+varying vec3 vPos; varying vec3 vNormal; varying vec3 vColor; varying float vDepth; varying float vAlpha; varying float vGlow;
 uniform float uFog; uniform float uSlow; uniform float uOpacity; uniform vec3 uFogColor;
 void main(){
   vec3 c=vColor;
+  vec3 n=abs(vNormal);
+  float glow=max(vGlow,0.0);
+  if(uStatic>0.5){
+    vec2 tile=n.y>.6?vPos.xz:(n.z>.6?vPos.xy:vPos.zy);
+    if(vGlow< -1.5){
+      vec2 uv=tile*vec2(1.12,.71);
+      vec2 win=fract(uv);
+      float seed=fract(dot(floor(uv),vec2(.21,.33))+vColor.g);
+      float on=step(.49,seed)*step(.21,win.x)*step(.36,win.y);
+      c=vec3(.047,.066,.125)+mix(uHot,uTint,seed)*on*.8;
+      glow=.89;
+    }else if(vGlow< -.5){
+      vec2 uv=vec2(.5-vPos.x*sign(vPos.z)/12.0,.5-(vPos.y-5.43)/3.0);
+      c=texture2D(uSign,uv).rgb;
+      glow=1.0;
+    }else if(glow<.5){
+      vec4 light=texture2D(uLight,vPos.xz/vec2(44.,64.)+.5);
+      float surface=texture2D(uPlate,tile*.19).r;
+      float base=clamp(1.-vPos.y,0.,1.);
+      float shade=mix(1.,light.a,base);
+      vec3 viewDir=normalize(uEye-vPos);
+      float rim=1.-abs(dot(vNormal,viewDir));
+      c=c*(.48+surface*.85)*(.68+light.rgb*1.62);
+      c+=light.rgb*(.16+.23*rim*rim)*surface;
+      if(vNormal.y>.95 && vPos.y<.04){
+        // Broken reflections under the overhead service strips.
+        vec2 mirror=vPos.xz+(vPos.xz-uEye.xz)*.48;
+        float band=abs(fract((mirror.x+.35)/9.)-.5);
+        float shine=pow(max(0.,1.-band*3.),5.)*smoothstep(.48,.82,surface);
+        c+=mix(uTint,uHot,.32)*shine*rim*.44;
+      }
+      c*=shade;
+    }
+  }else if(uFog>.5 && glow<.5){
+    vec3 light=texture2D(uLight,vPos.xz/vec2(44.,64.)+.5).rgb;
+    c+=light*.12;
+  }
+  if(uFog<.5 && glow<.5) {
+    // The first-person layer has a separate projection. Tint its rim with
+    // the district lights, independent of the camera's world coordinates.
+    float edge=1.-abs(dot(vNormal,normalize(vPos)));
+    c*=1.18;
+    c+=uTint*.105*edge*edge+uHot*.085*max(vNormal.y,0.);
+  }
   float lum=dot(c,vec3(0.299,0.587,0.114));
   vec3 graded=vec3(lum)*vec3(1.12,0.98,0.78);
   graded=(graded-0.42)*1.18+0.42;
-  c=mix(c,graded,uSlow*0.78*(1.0-vGlow*0.8));
+  c=mix(c,graded,uSlow*0.78*(1.0-glow*0.8));
   float fog=1.0-exp(-vDepth*vDepth*0.00038*uFog);
-  c=mix(c,uFogColor,min(fog,0.86)*(1.0-vGlow*0.6));
+  c=mix(c,uFogColor,min(fog,0.86)*(1.0-glow*0.72));
   gl_FragColor=vec4(c,vAlpha*uOpacity);
 }`;
 const CUBE = [];
@@ -77,6 +128,26 @@ export class Mesh {
     this.length = j;
   }
   // Streak between two points: a box oriented along the segment.
+  // Expand the indexed unit mesh into the existing lit vertex stream.
+  fixture(shape,x,y,z,w,h,d,color,R=IDENTITY) {
+    const {vertices:v,indices}=shape;
+    this.reserve(indices.length*9);
+    const out=this.data;
+    let j=this.length;
+    for(const idx of indices) {
+      const i=idx*6, a=v[i]*w*.001,b=v[i+1]*h*.001,c=v[i+2]*d*.001;
+      const nx=v[i+3]/w,ny=v[i+4]/h,nz=v[i+5]/d;
+      const inv=1/(Math.sqrt(nx*nx+ny*ny+nz*nz)||1);
+      out[j++]=x+R[0]*a+R[1]*b+R[2]*c;
+      out[j++]=y+R[3]*a+R[4]*b+R[5]*c;
+      out[j++]=z+R[6]*a+R[7]*b+R[8]*c;
+      out[j++]=(R[0]*nx+R[1]*ny+R[2]*nz)*inv;
+      out[j++]=(R[3]*nx+R[4]*ny+R[5]*nz)*inv;
+      out[j++]=(R[6]*nx+R[7]*ny+R[8]*nz)*inv;
+      out[j++]=color[0];out[j++]=color[1];out[j++]=color[2];
+    }
+    this.length=j;
+  }
   streak(a, b, width, color) {
     const d = [b[0]-a[0], b[1]-a[1], b[2]-a[2]], len = Math.hypot(...d);
     if (len < 1e-4) return;
@@ -109,17 +180,31 @@ export class Renderer {
     if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
     gl.deleteShader(vs); gl.deleteShader(fs); gl.useProgram(program);
     this.attributes = ['aPosition','aNormal','aColor'].map(n => gl.getAttribLocation(program, n));
-    this.u = Object.fromEntries(['VP','Eye','Mode','PointScale','Fog','Slow','Opacity','FogColor'].map(n => [n, gl.getUniformLocation(program, 'u'+n)]));
+    this.u = Object.fromEntries(['VP','Eye','Mode','PointScale','Fog','Slow','Opacity','FogColor','Tint','Hot','Static','Plate','Sign','Light'].map(n => [n, gl.getUniformLocation(program, 'u'+n)]));
     this.dynamic = new Mesh(65536); this.glow = new Mesh(65536); this.points = new Mesh(8192); this.glassMesh = new Mesh(4096); this.weaponMesh = new Mesh();
     this.glassKey = ''; this.skins = {...DEFAULT_SKINS}; this.history = new WeakMap(); this.lastVP = null; this.camera = null;
-    // Static level geometry is built once and uploaded once.
+    gl.uniform1i(this.u.Plate,0); gl.uniform1i(this.u.Sign,1); gl.uniform1i(this.u.Light,2);
+    this.textures=[]; this.staticBuffer=gl.createBuffer();
+    this.loadWorld(world);
+    gl.enable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE);
+    this.width = 0; this.height = 0;
+  }
+  loadWorld(world) {
+    const gl=this.gl, venue=CASES[world.level];
+    this.level=world.level;
+    const rng=seededRandom(405+world.level);
+    this.motes=Array.from({length:world.sky?325:135},()=>[rng()*44-22,rng()*8,rng()*64-32,.15+rng()]);
+    this.glassKey=null;
+    this.history=new WeakMap();
+    surfaces(gl,this.textures,world);
+    gl.uniform3fv(this.u.Tint,venue.tint);gl.uniform3fv(this.u.Hot,venue.hot);
     const mesh = new Mesh(131072);
     for (const b of world.geometry) mesh.box(b.x, b.y, b.z, b.w, b.h, b.d, b.color);
     for (const b of world.solids) if (b.h < 3) mesh.box(b.x+0.5, 0.012, b.z+0.4, b.w+0.7, 0.01, b.d+0.7, [0.11,0.11,0.12]);
-    this.staticBuffer = gl.createBuffer(); this.staticCount = mesh.length/9;
+    for(const f of world.fixtures) mesh.fixture(part[f.kind],f.x,f.y,f.z,f.w,f.h,f.d,f.color,
+      f.axis ? figureRotation(0,Math.PI/2) : IDENTITY);
+    this.staticCount = mesh.length/9;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.staticBuffer); gl.bufferData(gl.ARRAY_BUFFER, mesh.data.subarray(0, mesh.length), gl.STATIC_DRAW);
-    gl.enable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE);
-    this.width = 0; this.height = 0;
   }
   setSkins(skins) { this.skins = normalizeSkins(skins); }
   resize(quality = 1) {
@@ -143,7 +228,7 @@ export class Renderer {
   cameraFor(game, effects, {menu, time, reduced}) {
     const p = game.player, kc = game.killcam;
     if (menu) {
-      const t = time*0.06, eye = [Math.sin(t)*7, 3.1 + Math.sin(t*0.7)*0.4, 20 + Math.cos(t*0.8)*3];
+      const t = reduced?0:time*.075, eye = [Math.sin(t)*2.4, 4.85 + Math.sin(t*.7)*.25, 24 + Math.cos(t*.8)*1.7];
       const a = aimAngles([-eye[0]*0.6, 1.4-eye[1], -12-eye[2]]);
       return {eye, yaw:a.yaw, pitch:a.pitch, roll:0, fov:64, mode:'menu'};
     }
@@ -172,30 +257,42 @@ export class Renderer {
   }
   render(game, effects, opts = {}) {
     const {menu = false, time = 0, quality = 1, reduced = false} = opts;
+    if(this.level!==game.world.level)this.loadWorld(game.world);
     this.resize(quality);
     const gl = this.gl, cam = this.cameraFor(game, effects, {menu, time, reduced});
     this.camera = cam;
     const slow = menu ? 0 : reduced ? game.slow*0.5 : game.slow;
-    const fog = FOG.map((v,i) => mix(v, SLOW_FOG[i], slow));
+    const fog = FOG.map((v,i) => mix(v*.65+CASES[this.level].tint[i]*.09, SLOW_FOG[i], slow));
     gl.clearColor(fog[0], fog[1], fog[2], 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     const projection = perspective(cam.fov*Math.PI/180, this.width/this.height);
     const vp = multiply(projection, multiply(roll(cam.roll), view(cam.eye, cam.yaw, cam.pitch)));
     this.lastVP = vp;
     gl.uniformMatrix4fv(this.u.VP, false, vp); gl.uniform3fv(this.u.Eye, cam.eye); gl.uniform3fv(this.u.FogColor, fog);
     gl.uniform1f(this.u.Fog, 1); gl.uniform1f(this.u.Slow, slow); gl.uniform1f(this.u.Opacity, 1); gl.uniform1f(this.u.Mode, 0);
+    gl.uniform1f(this.u.Static,1);
     this.bind(this.staticBuffer); gl.drawArrays(gl.TRIANGLES, 0, this.staticCount);
+    gl.uniform1f(this.u.Static,0);
     // Lit dynamic geometry: enemies, corpses, glass shards.
     const dynamic = this.dynamic.clear(), glow = this.glow.clear();
     for (const b of game.bots) if (b.alive) this.figure(dynamic, glow, b, game, {});
     for (const c of game.corpses) this.figure(dynamic, glow, c, game, {corpse:true});
     for (const s of effects.shards) dynamic.obox(s.x, s.y, s.z, figureRotation(s.yaw, s.tilt), s.size, s.size*0.7, 0.012, s.color);
     for (const c of effects.casings) dynamic.obox(c.x, c.y, c.z, figureRotation(c.yaw, c.tilt), 0.011, 0.011, 0.026, [0.95,0.7,0.3]);
+    for(const s of game.shards) if(!s.taken){
+      const spin=reduced?0:game.time*1.7, y=1+.14*Math.sin(spin);
+      dynamic.fixture(part.prism,s.x,y,s.z,.64,1.05,.64,[.23,1.49,1.16],figureRotation(spin));
+      glow.ring([s.x,y,s.z],[0,1,0],.55,.036,[.19,.76,.63]);
+      glow.ring([s.x,.055,s.z],[0,1,0],.77,.05,[.12,.62,.52]);
+    }
     this.drawMesh(dynamic);
     // Translucent intact glass.
     const key = game.glass.map(g => g.intact ? 1 : 0).join('');
     if (key !== this.glassKey) {
       this.glassKey = key; const m = this.glassMesh.clear();
-      for (const g of game.glass) if (g.intact) m.box(g.x, g.y, g.z, g.w, g.h, g.d, [0.55,0.75,0.8]);
+      for (const g of game.glass) if (g.intact) {
+        m.box(g.x,g.y,g.z,g.w,g.h,g.d,[.35,.64,.84]);
+        for(const y of [g.h-.11,1.12,1.18,.18]) m.box(g.x,y,g.z,g.w+.009,.026,g.d+.009,[.67,1.2,1.05]);
+      }
     }
     gl.enable(gl.BLEND); gl.depthMask(false);
     if (this.glassMesh.length) { gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.uniform1f(this.u.Opacity, 0.2); this.drawMesh(this.glassMesh); gl.uniform1f(this.u.Opacity, 1); }
@@ -214,8 +311,17 @@ export class Renderer {
       glow.box(f.pos[0], f.pos[1], f.pos[2], s*0.4, s, s*0.4, [1*k, 0.6*k, 0.25*k]);
     }
     if (glow.length) { gl.uniform1f(this.u.Mode, 2); this.drawMesh(glow); }
-    if (effects.particles.length) {
+    const ambient=quality!==0 && !reduced;
+    if (effects.particles.length || ambient) {
       const dust = this.points.clear();
+      if(ambient){
+        const sky=game.world.sky, ember=this.level===2;
+        const t=game.time, color=ember?[1,.44,.13]:sky?[.4,.73,1]:[.98,.84,.57];
+        for(const [x,y,z,k] of this.motes){
+          const h=(y+t*(ember?1.6:sky?-4.3:-.24)*k)%8;
+          dust.vertex([x+.24*Math.sin(t*k+y),h<0?h+8:h,z],[.022+.018*k,.37*k,0],color);
+        }
+      }
       for (const p of effects.particles) dust.vertex([p.x, p.y, p.z], [p.size, Math.min(1, p.life*2.5), 0], p.color);
       gl.uniform1f(this.u.Mode, 1); gl.uniform1f(this.u.PointScale, this.height/(2*Math.tan(cam.fov*Math.PI/360)));
       this.drawMesh(dust, true);
@@ -276,12 +382,28 @@ export class Renderer {
       x *= s; y *= s; z *= s;
       target.obox(f.x + R[0]*x + R[1]*y + R[2]*z, f.y - sink + lift + R[3]*x + R[4]*y + R[5]*z, f.z + R[6]*x + R[7]*y + R[8]*z, R, w*s, h*s, d*s, ghost || color);
     };
+    const curve=(x,y,z,w,h,d,color)=>{
+      x*=s;y*=s;z*=s;
+      target.fixture(part.shell,f.x+R[0]*x+R[1]*y+R[2]*z,
+        f.y-sink+lift+R[3]*x+R[4]*y+R[5]*z,f.z+R[6]*x+R[7]*y+R[8]*z,
+        w*s,h*s,d*s,ghost||color,R);
+    };
     const suit = flash ? [0.95,0.92,0.85] : look.suit, trim = look.trim;
     if (!corpse && !ghost) mesh.box(f.x, 0.02, f.z, 0.9*s, 0.02, 0.7*s, [0.05,0.05,0.06]);
     const gait = corpse ? 0.15 : Math.sin(f.phase*9)*0.12;
     box(-0.2, 0.37, gait, 0.26, 0.74, 0.3, trim); box(0.2, 0.37, -gait, 0.26, 0.74, 0.3, trim);
     box(-0.2, 0.06, gait-0.06, 0.3, 0.12, 0.42, [0.04,0.04,0.05]); box(0.2, 0.06, -gait-0.06, 0.3, 0.12, 0.42, [0.04,0.04,0.05]);
-    box(0, 1.19, 0, 0.78, 0.98, 0.5, suit);
+    box(0,1.16,0,.66,.87,.46,suit);
+    curve(0,1.36,0,.93,.73,.57,suit);
+    box(0,.93,0,.79,.105,.55,trim);
+    box(0,.93,-.29,.16,.08,.038,look.shirt);
+    for(const side of [-1,1]){
+      const offset=side<0?0:-.18;
+      curve(side*.46,1.5,offset,.38,.38,.43,trim);
+      box(side*.46,1.53,offset-.21,.18,.06,.034,look.visor);
+      box(side*.47,1.01,offset,.31,.11,.4,trim);
+      box(side*.2,.37,-side*gait-.154,.21,.18,.06,suit);
+    }
     box(0, 0.78, 0.02, 0.84, 0.32, 0.56, suit); // coat tails
     box(0, 1.45, -0.26, 0.2, 0.42, 0.03, look.shirt); box(0, 1.42, -0.28, 0.07, 0.34, 0.02, look.tie); // shirt and tie
     this.enemyDetail(box, enemySkin.detail, look, f, corpse);
@@ -289,9 +411,14 @@ export class Renderer {
     box(-0.5, 1.17, 0, 0.24, 0.72, 0.34, suit); box(0.5, 1.17, -0.18, 0.24, 0.72, 0.34, suit);
     box(-0.5, 0.76, 0, 0.2, 0.16, 0.2, look.skin);
     if (!(corpse && f.head)) {
-      box(0, 1.93, 0, 0.5, 0.52, 0.5, look.skin); box(0, 2.2, 0.03, 0.54, 0.1, 0.54, trim);
+      curve(0,1.945,0,.61,.65,.59,look.skin);
+      box(0,1.91,-.216,.5,.24,.16,trim);
+      for(const side of [-1,1]){
+        box(side*.28,1.94,0,.078,.26,.24,trim);
+        box(side*.19,1.81,-.223,.065,.19,.12,look.shirt);
+      }
       const visor = charge ? [1.6,0.3,0.12] : look.visor;
-      box(0, 1.97, -0.26, 0.46, 0.11, 0.04, visor);
+      box(0, 1.97, -.303, .46, .085, .04, visor);
     } else box(0, 1.75, 0, 0.34, 0.12, 0.34, [0.15,0.15,0.15]);
     // Weapon in the right hand.
     if (!corpse) {
@@ -333,13 +460,41 @@ export class Renderer {
     const dive = p.diving || p.prone > 0 ? 1 : 0;
     const dy = -sway - reloadT*0.28 - switchT*0.45 - dive*0.02, dx = dive*p.diveSide*0.03;
     const finish = WEAPON_SKINS[this.skins[def.id]] || WEAPON_SKINS.factory;
-    const {metal, edge, grip} = finish, sleeve = [0.1,0.085,0.08], skin = [0.6,0.45,0.35], sight = [1.3,1.2,0.9];
+    const {metal, edge, grip} = finish, sleeve = [.075,.095,.14], skin = [.16,.19,.24], sight = [1.3,1.2,0.9];
     // Parts are placed in the gun's own frame, then turned slightly toward the crosshair.
     const gun = (ox, oy, oz, yaw, pitch) => {
       const R = figureRotation(yaw, pitch);
-      const part = (x, y, z, w, h, d, color) => mesh.obox(ox + R[0]*x + R[1]*y + R[2]*z, oy + R[3]*x + R[4]*y + R[5]*z, oz + R[6]*x + R[7]*y + R[8]*z, R, w, h, d, color);
+      const draw = (x,y,z,w,h,d,color)=>mesh.obox(ox+R[0]*x+R[1]*y+R[2]*z,
+        oy+R[3]*x+R[4]*y+R[5]*z,oz+R[6]*x+R[7]*y+R[8]*z,R,w,h,d,color);
+      const part = (x,y,z,w,h,d,color)=>{
+        draw(x,y,z,w,h,d,color);
+        if(color===skin){
+          // Knuckle guards and segmented glove.
+          for(let i=0;i<4;i++)draw(x,y+.004,z+d*(i-1.5)/4,w*1.1,h*1.03,d*.2,[.1,.12,.16]);
+          draw(x,y+h*.51,z,w*.7,.006,d*.7,edge);
+        }
+        if(color!==sleeve)return;
+        const cuff=z-d*.29;
+        for(let i=0;i<4;i++)draw(x,y,z+d*(i-1.5)*.21,w*1.08,h*1.06,.012,[.16,.18,.23]);
+        draw(x,y,cuff,w*1.14,h*1.16,.066,[.09,.13,.18]);
+        draw(x,y,cuff-.026,w*1.16,h*1.18,.004,finish.accent);
+        draw(x,y+h*.6,cuff,w*.84,.008,.048,[.031,.051,.06]);
+        // Live hourglass segments, including during shootdodge.
+        for(let i=0;i<5;i++)draw(x+(i-2)*w*.154,y+h*.663,cuff,w*.11,.003,.031,
+          game.focus>20*i?(game.focusOn?[1.5,.93,.22]:[.24,1.4,1.1]):[.18,.18,.2]);
+      };
       // A skinned panel: the base box plus the skin's surface pattern.
-      part.panel = (x, y, z, w, h, d, color) => { part(x, y, z, w, h, d, color); weaponPattern(finish.pattern, [x, y, z, w, h, d], finish.accent, part); };
+      part.panel = (x,y,z,w,h,d,color)=>{
+        part(x,y,z,w,h,d,color);
+        weaponPattern(finish.pattern,[x,y,z,w,h,d],finish.accent,part);
+        if(d<.1)return;
+        for(const side of [-1,1]){
+          draw(x+w*.43*side,y+h*.5,z,w*.065,.002,d*.94,finish.accent);
+          for(let i=0;i<5;i++)draw(x+w*.5*side,y,z+d*(.27+i*.044),.002,h*.76,.003,finish.accent);
+        }
+        draw(x,y,z+d*.5,w*.83,h*.72,.002,metal);
+        draw(x,y+h*.17,z+d*.51,w*.61,.002,.003,[.2,1.4,1.15]);
+      };
       return part;
     };
     const flash = (part, z, k) => { if (k > 0.6 && !reduced) { part(0, 0.012, z, 0.07*k, 0.07*k, 0.12, [1.6,1.25,0.6]); part(0, 0.012, z - 0.02, 0.14*k, 0.02, 0.02, [1.6,1.1,0.5]); } };
