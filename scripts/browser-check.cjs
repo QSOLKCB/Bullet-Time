@@ -182,6 +182,12 @@ const fail = message => { console.error('FAIL:', message); process.exitCode = 1;
   await shot('10-case-clear');
   await page.click('#next-case');
   await page.waitForFunction(() => __bulletTime.state === 'playing' && __bulletTime.game.level === 1);
+  await page.waitForFunction(() => __bulletTime.game.realTime >= 0.25);
+  const capture = await page.evaluate(() => {
+    const {player, stats} = __bulletTime.game;
+    return {yaw:player.yaw, pitch:player.pitch, shots:stats.shots};
+  });
+  if (capture.yaw || capture.pitch || capture.shots) fail('next case click moved aim or fired ' + JSON.stringify(capture));
   await shot('11-cold-freight');
   await page.keyboard.press('Escape');
   await page.click('#quit');

@@ -235,7 +235,9 @@ $('next-case').onclick=()=>{
   venue++; overtime=false; refreshRoute(); startRun();
 };
 $('resume').onclick = requestLock; $('quit').onclick = menu; $('results-menu').onclick = menu;
+let firstLockedMove = false;
 document.addEventListener('pointerlockchange', () => {
+  firstLockedMove = document.pointerLockElement === canvas;
   if (document.pointerLockElement === canvas) { if (state === 'paused') beginPlaying(); else if (state !== 'playing') document.exitPointerLock(); }
   else if (state === 'playing' && prefs.profile === 'mouse') pauseGame();
 });
@@ -267,6 +269,12 @@ window.addEventListener('keydown', e => {
 window.addEventListener('keyup', e => { keys.delete(e.code); if (e.code === 'KeyQ' && prefs.focusHold && state === 'playing') focusPress(false); });
 window.addEventListener('mousemove', e => {
   if (state !== 'playing' || prefs.profile !== 'mouse' || document.pointerLockElement !== canvas || game.killcam || game.dying > 0) return;
+  // Chromium can report a warp to (0,0) on capture while clientX/Y
+  // still hold the menu click. Ignore only that exact initial displacement.
+  if (firstLockedMove && (e.movementX || e.movementY)) {
+    firstLockedMove = false;
+    if (e.movementX === -e.clientX && e.movementY === -e.clientY) return;
+  }
   // Look is applied in real time: bullet time never slows your aim.
   const scale = 0.0021*prefs.sensitivity, p = game.player;
   p.yaw += clamp(e.movementX, -400, 400)*scale;
