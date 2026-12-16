@@ -13,7 +13,34 @@ python3 -m http.server 8000
 # open http://localhost:8000
 ```
 
-Choose **The Gauntlet** (endless waves, one life, score attack) or **The Range** (practice, no incoming fire), then **Step into the terminal**.
+Start **Night Circuit** for the campaign. To see any of the new levels immediately, select **The Range**, pick a numbered arena, and enter practice. **The Gauntlet** offers endless waves with one life and separate arena records. **Daily Rewind** rotates the arena and seed at midnight UTC. Finish three waves without abilities to set a daily best and extend your streak. Replaying the same day can improve your score but only counts once toward the streak.
+
+## Night Circuit
+
+Clear a case to open the next one. Each case has four marks to earn across winning runs. Finish the case, collect all three time shards in a single run, meet the skill target and come back for an **Overtime** victory. Overtime adds a final wave and switches off passive healing. Between-wave recovery still works.
+
+| Case | Arena | Waves | Skill target |
+| --- | --- | ---: | --- |
+| 01 | Terminal Nine | 2 | 3 bullet-time kills |
+| 02 | Cold Freight | 2 | 3-kill chain |
+| 03 | Arc Furnace | 3 | Break 4 glass panes yourself |
+| 04 | Glass Garden | 3 | 2 mid-dive kills |
+| 05 | Black Relay | 3 | 2 long shots |
+| 06 | Slipstream | 4 | 5-kill chain |
+| 07 | Zenith Crown | 4 | 4 mid-dive kills |
+
+Follow the shard indicator before finishing the last wave. Each pickup gives 250 points and up to 25 focus. Marks add up to 28 and never get spent. Equip one ability in the case menu.
+
+| Marks | Ability | Effect |
+| ---: | --- | --- |
+| 2 | Reserve | Start with full focus |
+| 5 | Rebound | Recover 15 health on each mid-dive kill |
+| 9 | Flywheel | Keep a chain alive for 1.2 seconds longer |
+| 14 | Second wind | Survive one fatal hit per case with 25 health |
+
+Progress, records, streaks and settings stay in this browser. Clearing site data removes them. If browser storage is unavailable you can still play, with changes limited to the session. The campaign, Overtime, daily challenge and Gauntlet have separate scores.
+
+## Controls
 
 | Action | Keyboard + mouse | Xbox |
 | --- | --- | --- |
@@ -64,7 +91,7 @@ Kill 100 (runner 120, heavy 200) · headshot +50 · fired in bullet time +50 · 
 
 ## Develop
 
-Node 22+ is needed only for checks. There's no `npm install`.
+The static build and repository checks use Node 22+. Bun can run the simulation suite directly with `bun test tests/*.test.mjs`. No package installation is needed for these steps.
 
 ```sh
 npm test         # simulation tests (node --test)
@@ -73,14 +100,26 @@ npm run skins    # regenerate skin swatches from src/skins.js
 npm run build    # package dist/
 ```
 
-`scripts/browser-check.cjs` (Playwright, CI tooling only) renders the game in Chromium with software WebGL, drives bullet time, a shootdodge, glass, the final-bullet camera, incoming fire, pause, death and the skin picker, and saves screenshots to `artifacts/`. The included workflow runs everything and deploys `dist/` to GitHub Pages on pushes to `main`. Enable it once under **Settings → Pages → Source → GitHub Actions**.
+For a **single offline file**, run `bun scripts/standalone.mjs` from the repository root with Bun 1.3.5. Open `artifacts/Bullet-Time-Night-Circuit-Offline.html` in a desktop browser. This file embeds the scripts, CSS, icon and skin previews. Local-file save behaviour varies by browser, so keep the same filename and location for replays. The served game has a separate save and caches its runtime through the service worker.
+
+### Rendering and authoring
+
+The night venues use procedural surfaces and signs, a baked RGB light grid with contact shading, glowing fixtures and moving particles. The WebGL 2 renderer also supports WebGL 1. It retains scenery buffers until the venue changes. See [NOTICE](NOTICE) for the VANILLAJS, FPSJS, BlackSector and Seclusion design references.
+
+Six unit meshes are generated with Three.js r180 from the [FOUNDRY](https://github.com/QSOLKCB/FOUNDRY/tree/366eeb755ec2dfcaad4fa8af287f48352a447064) checkout. To regenerate them, run `bun scripts/forge.mjs ../FOUNDRY` with that revision checked out next to this repository. The generated data is checked in, so playing and packaging require neither Three.js nor FOUNDRY.
+
+### Browser checks
+
+`scripts/browser-check.cjs` (Playwright, CI tooling only) renders the game in Chromium with software WebGL, drives bullet time, a shootdodge, glass, the final-bullet camera, incoming fire, pause, death, the skin picker, case unlocks and daily mode, and saves screenshots to `artifacts/`. The included workflow runs everything and deploys `dist/` to GitHub Pages on pushes to `main`. Enable it once under **Settings → Pages → Source → GitHub Actions**.
 
 | File | Responsibility |
 | --- | --- |
 | `src/game.js` | Pure fixed-step simulation: three clocks (world / player / weapon), projectiles, dives, enemies, waves, killcam |
 | `src/renderer.js` | WebGL: lit, additive-glow and point passes, figures and corpses, bullets, ripples, afterimages, glass, viewmodels, cameras |
 | `src/skins.js` | Weapon and enemy skin data and pattern decals |
-| `src/world.js` | Terminal Nine, an original transit concourse |
+| `src/circuit.js` | Cases, rewards, save validation, daily plans and streaks |
+| `src/world.js`, `src/districts.js` | Terminal Nine and six additional arena layouts |
+| `src/surfaces.js`, `src/fixtures.js` | Procedural textures, lighting and generated mesh data |
 | `src/clock.js` | Fixed real-time tick accumulator with drift-repaying vsync snapping (from VANILLAJS 1.2) |
 | `src/lead.js` | Constant-velocity intercept solver behind enemy aim (from VANILLAJS 1.2) |
 | `src/frame-gate.js` | Skips redrawing the frozen frame on the pause and results screens (from VANILLAJS 1.2) |
@@ -89,4 +128,4 @@ npm run build    # package dist/
 
 ## Original work
 
-The arena, characters, weapons, skins, UI and audio are original to this project. It's inspired by the slow-motion shooter genre but isn't affiliated with any existing game and uses none of their assets, names or characters. [Apache-2.0](LICENSE).
+The arenas, characters, weapons, skins, UI and audio are original to this project. It's inspired by the slow-motion shooter genre but isn't affiliated with any existing game and uses none of their assets, names or characters. [Apache-2.0](LICENSE).

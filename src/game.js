@@ -1,4 +1,5 @@
 import {clamp, mix, forward, seededRandom, boxAt, rayBox, segmentDistance} from './math.js';
+import {CASES, PERKS, dailyPlan} from './circuit.js';
 import {makeWorld} from './world.js';
 import {Navigation} from './navigation.js';
 import {leadIntercept} from './lead.js';
@@ -92,20 +93,33 @@ function gaussian(random) { return (random() + random() + random() - 1.5) / 1.5;
 
 export class Game {
   constructor(mode = 'run', seed = 9, options = {}) {
-    this.mode = mode; this.random = seededRandom(seed); this.world = makeWorld();
+    this.mode = mode;
+    this.daily = mode==='run' ? dailyPlan(options.day) : null;
+    this.random = seededRandom(this.daily?.seed ?? seed);
+    this.level = this.daily?.level ?? (Number.isInteger(options.level) && CASES[options.level] ? options.level : 0);
+    this.world = makeWorld(this.level);
+    this.circuit = !!this.daily || (mode === 'run' && options.circuit === true);
+    this.overtime = this.circuit && !this.daily && options.overtime === true;
+    this.perk = this.circuit && !this.daily && Number.isInteger(options.perk) && PERKS[options.perk] ? options.perk : 0;
+    this.revived = false;
+    this.comboWindow = RULES.comboWindow + (this.perk === 3 ? 1.2 : 0);
+    this.won = false;
+    this.rounds = this.daily ? this.daily.waves : this.circuit ?
+      CASES[this.level].waves.concat(this.overtime ? ['HRRHGRHGRGH'] : []) : [];
+    this.shards = this.circuit ? CASES[this.level].shards.map(([x,z])=>({x,z,taken:false})) : [];
     this.options = {killcam: options.killcam !== false};
     this.glass = this.world.glass.map((g, id) => ({...g, id, intact:true}));
     this.refreshBlockers();
     this.navigation = new Navigation(this.world.solids, this.world.bounds);
     this.time = 0; this.realTime = 0; this.timeScale = 1; this.slow = 0;
-    this.focus = RULES.focusStart; this.focusOn = false;
+    this.focus = this.perk === 1 ? RULES.focusMax : RULES.focusStart; this.focusOn = false;
     this.finished = false; this.events = []; this.dying = 0; this.moving = false;
     const [sx, sz] = this.world.start;
     this.player = {x:sx, y:0, z:sz, yaw:0, pitch:0, vy:0, grounded:true, crouch:false, health:RULES.health, invulnerable:1.5,
       vx:0, vz:0, diving:false, diveX:0, diveZ:0, diveSide:0, prone:0, diveCooldown:0, eye:1.68, roll:0};
     this.ammo = WEAPONS.map(w => w.mag);
     this.weapon = {index:0, cooldown:0, reload:0, switching:0, recoil:0, recoilL:0, recoilR:0, hand:-1, bloom:0, queued:0};
-    this.stats = {score:0, kills:0, shots:0, hits:0, heads:0, slowKills:0, airKills:0, longKills:0, glass:0, bestCombo:0, waves:0, time:0, focusTime:0, dives:0};
+    this.stats = {score:0, kills:0, shots:0, hits:0, heads:0, slowKills:0, airKills:0, longKills:0, glass:0, playerGlass:0, bestCombo:0, waves:0, time:0, focusTime:0, dives:0};
     this.combo = 0; this.lastKill = -10; this.lastDamage = -10;
     this.bots = []; this.corpses = []; this.bullets = []; this.nextId = 1;
     this.wave = 0; this.queue = []; this.spawnTimer = 0; this.breakTimer = RULES.firstWave;
@@ -234,7 +248,7 @@ export class Game {
     const p = this.player;
     p.invulnerable = Math.max(0, p.invulnerable - dt);
     p.diveCooldown = Math.max(0, p.diveCooldown - pdt);
-    if (this.realTime - this.lastDamage > RULES.regenDelay && this.mode === 'run') p.health = Math.min(RULES.health, p.health + RULES.regenRate*dt);
+    if (!this.overtime && this.realTime - this.lastDamage > RULES.regenDelay && this.mode === 'run') p.health = Math.min(RULES.health, p.health + RULES.regenRate*dt);
     if (input.dive) this.tryDive(input);
     const wantCrouch = !!input.crouch && !p.diving && p.prone <= 0;
     if (wantCrouch || !this.blockers.some(b => occupied(p.x, p.z, p.y, 1.75, 0.3, b))) p.crouch = wantCrouch;
@@ -297,15 +311,18 @@ export class Game {
     if (this.mode !== 'run' || p.invulnerable > 0 || this.busy) return false;
     p.health = Math.max(0, p.health - amount); this.lastDamage = this.realTime;
     this.emit('damage', {amount, from});
-    if (p.health === 0) {
+    if (p.health === 0 && this.perk === 4 && !this.revived) {
+      this.revived = true; p.health = 25; p.invulnerable = 1.5;
+      this.emit('revive');
+    } else if (p.health === 0) {
       this.dying = RULES.killcamDeath; this.focusOn = false; this.combo = 0;
       this.emit('death');
     }
     return true;
   }
-  shatter(g, point, dir) {
+  shatter(g, point, dir, owner = "player") {
     if (!g.intact) return;
-    g.intact = false; this.refreshBlockers(); this.stats.glass++;
+    g.intact = false; this.refreshBlockers(); this.stats.glass++; if(owner==='player')this.stats.playerGlass++;
     this.emit('glass', {pane:g, point, dir});
   }
   hitBot(bullet, t) {
@@ -321,7 +338,8 @@ export class Game {
     bot.alive = false;
     const def = ENEMIES[bot.type], head = t.part === 'head', slow = !!bullet.slowShot, air = !!bullet.midair;
     const range = Math.hypot(bot.x - bullet.start[0], bot.z - bullet.start[2]), long = range > 24;
-    this.combo = this.realTime - this.lastKill <= RULES.comboWindow ? this.combo + 1 : 1; this.lastKill = this.realTime;
+    this.combo = this.realTime - this.lastKill <= this.comboWindow ? this.combo + 1 : 1; this.lastKill = this.realTime;
+    if (air && this.perk === 2) this.player.health = Math.min(RULES.health, this.player.health + 15);
     const multiplier = Math.min(5, this.combo);
     const points = (def.points + (head ? 50 : 0) + (slow ? 50 : 0) + (air ? 100 : 0) + (long ? 50 : 0)) * multiplier;
     const s = this.stats;
@@ -351,7 +369,7 @@ export class Game {
     const reach = Math.min(max, wall);
     for (const g of this.glass) if (g.intact) {
       const d = rayBox(b.pos, b.dir, g, reach);
-      if (d !== null) this.shatter(g, b.pos.map((v,i) => v + b.dir[i]*d), b.dir);
+      if (d !== null) this.shatter(g, b.pos.map((v,i) => v + b.dir[i]*d), b.dir, b.owner);
     }
     if (b.owner === 'player') {
       const t = traceShot(b.pos, b.dir, [], b.passed ? this.bots.filter(bot => !b.passed.includes(bot.id)) : this.bots, reach);
@@ -402,10 +420,11 @@ export class Game {
     this.wave++;
     const n = this.wave, count = Math.min(3 + n*2, 23);
     this.queue = [];
-    for (let i = 0; i < count; i++) this.queue.push(n >= 3 && i % 5 === 4 ? 'heavy' : n >= 2 && i % 3 === 2 ? 'runner' : 'grunt');
+    if (this.circuit) this.queue = [...this.rounds[n-1]].map(id=>({G:'grunt',R:'runner',H:'heavy'})[id]);
+    else for (let i = 0; i < count; i++) this.queue.push(n >= 3 && i % 5 === 4 ? 'heavy' : n >= 2 && i % 3 === 2 ? 'runner' : 'grunt');
     for (let i = this.queue.length - 1; i > 0; i--) { const j = Math.floor(this.random()*(i+1)); [this.queue[i], this.queue[j]] = [this.queue[j], this.queue[i]]; }
     this.spawnTimer = 0;
-    this.emit('wave', {wave:n, count});
+    this.emit('wave', {wave:n, count:this.queue.length});
   }
   spawnBot(type) {
     const def = ENEMIES[type], p = this.player, spots = this.world.spawns;
@@ -466,7 +485,7 @@ export class Game {
     return true;
   }
   moveBot(b, dx, dz, height) {
-    for (const g of this.glass) if (g.intact && occupied(b.x + dx*8, b.z + dz*8, b.y, height, 0.45, g)) this.shatter(g, [b.x, 1.2, b.z], [Math.sign(dx)||0, 0, Math.sign(dz)||0]);
+    for (const g of this.glass) if (g.intact && occupied(b.x + dx*8, b.z + dz*8, b.y, height, 0.45, g)) this.shatter(g, [b.x, 1.2, b.z], [Math.sign(dx)||0, 0, Math.sign(dz)||0], 'enemy');
     moveBody(b, dx, dz, this.blockers, 0.42, height);
   }
   updateBot(b, wdt) {
@@ -535,7 +554,15 @@ export class Game {
     this.corpses.length = write;
   }
   updateWaves(dt, wdt) {
-    if (this.killcam) return;
+    if (this.busy) return;
+    for (const shard of this.shards) {
+      if (shard.taken || Math.hypot(shard.x-this.player.x,shard.z-this.player.z)>1.35 ||
+          this.lineBlocked(this.eyePosition(),[shard.x,1,shard.z])) continue;
+      shard.taken = true;
+      this.focus = Math.min(RULES.focusMax,this.focus+25);
+      this.stats.score += 250;
+      this.emit('shard', {count:this.shards.filter(s=>s.taken).length});
+    }
     if (this.breakTimer > 0) { this.breakTimer -= dt; if (this.breakTimer <= 0) { this.breakTimer = 0; this.startWave(); } return; }
     const alive = this.bots.length;
     if (this.queue.length && alive < this.maxAlive()) {
@@ -549,6 +576,11 @@ export class Game {
       this.focus = Math.min(RULES.focusMax, this.focus + 25);
       this.breakTimer = RULES.waveBreak;
       this.emit('waveClear', {wave:this.wave, bonus});
+      if (this.circuit && this.wave === this.rounds.length) {
+        this.breakTimer = 0;
+        this.won = this.finished = true;
+        this.emit('end');
+      }
     }
   }
 
@@ -576,7 +608,7 @@ export class Game {
       if (this.focus === 0) { this.focusOn = false; this.emit('focusOff', {empty:true}); }
     } else if (!this.focusOn && this.focus < RULES.focusRegenCap) this.focus = Math.min(RULES.focusRegenCap, this.focus + RULES.focusRegen*dt);
     if (!this.killcam && this.dying <= 0) this.stats.time += dt;
-    if (this.realTime - this.lastKill > RULES.comboWindow) this.combo = 0;
+    if (this.realTime - this.lastKill > this.comboWindow) this.combo = 0;
     this.updatePlayer(dt, pdt, input);
     this.updateWeapon(gdt, input);
     this.updateBullets(wdt);

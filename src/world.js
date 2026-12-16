@@ -1,4 +1,6 @@
 import {boxAt} from './math.js';
+import {CASES} from "./circuit.js";
+import {buildDistrict, dress} from "./districts.js";
 // TERMINAL NINE: an original abandoned transit concourse. Two colonnades of
 // pillars, glass partitions to dive through, low benches and kiosks for cover.
 // Colours whose RGB sum exceeds 2.6 are rendered as emissive light sources.
@@ -9,7 +11,8 @@ export const PALETTE = {
   lamp:[1.55,1.38,1.05], sign:[0.25,1.35,1.10], warn:[1.5,0.55,0.25]
 };
 export const BOUNDS = Object.freeze({minX:-22, maxX:22, minZ:-32, maxZ:32, ceiling:8});
-export function makeWorld() {
+export function makeWorld(level = 0) {
+  if (!Number.isInteger(level) || !CASES[level]) level = 0;
   const geometry = [], solids = [], glass = [];
   const add = (x,y,z,w,h,d,color,solid=false) => {
     const b = {x,y,z,w,h,d,color,...boxAt(x,y,z,w,h,d)};
@@ -17,6 +20,7 @@ export function makeWorld() {
   };
   const pane = (x,y,z,w,h,d) => { glass.push({x,y,z,w,h,d,...boxAt(x,y,z,w,h,d)}); };
   const p = PALETTE;
+  if(level) return buildDistrict({level,geometry,solids,glass,bounds:BOUNDS},add,pane);
   // Shell: floor, ceiling, walls.
   add(0,-0.25,0,46,0.5,66,p.floor);
   for (let x=-20; x<=20; x+=4) add(x,0.004,0,0.06,0.01,64,p.tile);
@@ -66,9 +70,9 @@ export function makeWorld() {
   }
   // Side-wall advertising panels.
   for (const x of [-21.9,21.9]) for (const z of [-18,-6,6,18]) add(x,3.6,z,0.08,2.2,5,z%12===0?[1.0,0.62,0.95]:[0.95,0.85,0.55]);
-  return {
+  return dress({level,
     geometry, solids, glass, bounds: BOUNDS,
     start: [-5.5, 8],
     spawns: [[0,-29],[-16,-29],[16,-29],[0,29],[-16,29],[16,29],[-20,-6],[20,6],[-20,19],[20,-19],[-13,-29],[13,29]]
-  };
+  });
 }
